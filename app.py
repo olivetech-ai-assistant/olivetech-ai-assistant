@@ -1,0 +1,734 @@
+"""
+OliveTech AI Assistant - v7 PRODUCTION QUALITY
+- Real LLM: Groq openai/gpt-oss-120b (primary), openai/gpt-oss-20b (fallback). Dead llama models NOT used.
+- Quality: AI must output Markdown tables/headings/bold for invoices, quotes, templates. Frontend RENDERS Markdown (tables, colours) + Copy button. No plain-text wall.
+- Bilingual: EN | Tok Pisin toggle, language rule is highest priority.
+- Supabase via service_role only. /api/test-groq proves Groq works.
+- Fallback if Groq down: short rule-based reply, never blank.
+KNOWLEDGE at top is source of truth. If fact not there, AI must NOT invent it.
+"""
+import os, re, uuid
+from datetime import datetime, timezone
+import requests, io
+from flask import Flask, request, jsonify, render_template_string, send_file
+app = Flask(__name__)
+# --- Document / Image generation (reportlab, python-docx, Pillow) - imported lazily so chat still works if a lib is missing ---
+def _pdf_invoice(data, doc_type):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.colors import HexColor, white, black
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.enums import TA_LEFT, TA_RIGHT
+    buf = io.BytesIO()
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("t", parent=styles["Title"], fontSize=26, textColor=HexColor("#0f766e"), alignment=TA_LEFT, spaceAfter=2)
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=13, textColor=HexColor("#0f766e"), spaceBefore=10, spaceAfter=6)
+    normal = ParagraphStyle("n", parent=styles["Normal"], fontSize=10, leading=14)
+    small = ParagraphStyle("s", parent=styles["Normal"], fontSize=9, leading=12, textColor=HexColor("#64748b"))
+    story = []
+    story.append(Paragraph("🌿 OliveTech", title_style))
+    story.append(Paragraph("Professional Business Documents  •  Papua New Guinea", small))
+    story.append(HRFlowable(width="100%", thickness=2, color=HexColor("#0f766e"), spaceAfter=10))
+    titles = {"invoice":"INVOICE","quote":"QUOTATION","proposal":"BUSINESS PROPOSAL","letter":"BUSINESS LETTER"}
+    story.append(Paragraph(titles.get(doc_type,"DOCUMENT"), ParagraphStyle("dt", parent=styles["Heading1"], fontSize=20, textColor=HexColor("#0f172a"))))
+    story.append(Paragraph(f"Document No: {data.get('doc_no') or 'OT-001'} &nbsp;&nbsp;|&nbsp;&nbsp; Date: {data.get('date') or datetime.now(timezone.utc).strftime('%d %B %Y')}", normal))
+    story.append(Spacer(1,6))
+    story.append(Paragraph("FROM", h2))
+    story.append(Paragraph(f"<b>{data.get('business_name') or 'Your Business Name'}</b><br/>{data.get('business_phone') or 'Phone: [Your Phone]'}<br/>{data.get('business_email') or 'Email: [Your Email]'}", normal))
+    story.append(Paragraph("BILL TO / CLIENT", h2))
+    story.append(Paragraph(f"<b>{data.get('client_name') or 'Client Name'}</b><br/>{data.get('client_phone') or 'Phone: [Client Phone]'}<br/>{data.get('client_email') or ''}", normal))
+    if doc_type in ("invoice","quote","proposal"):
+        story.append(Paragraph("ITEMS", h2))
+        header = [Paragraph("<b>Description</b>", normal), Paragraph("<b>Qty</b>", normal), Paragraph("<b>Price (K)</b>", normal), Paragraph("<b>Total (K)</b>", normal)]
+        rows = [header]
+        total = 0.0
+        for it in data.get("items") or [{"desc":"Service","qty":1,"price":0}]:
+            try: q=float(it.get("qty",1)); pr=float(it.get("price",0))
+            except: q=1; pr=0
+            lt=q*pr; total+=lt
+            rows.append([Paragraph(str(it.get("desc","Service")), normal), Paragraph(str(q), normal), Paragraph(f"K {pr:,.2f}", normal), Paragraph(f"K {lt:,.2f}", normal)])
+        rows.append([Paragraph("", normal), Paragraph("", normal), Paragraph("<b>TOTAL</b>", normal), Paragraph(f"<b>K {total:,.2f}</b>", normal)])
+        t = Table(rows, colWidths=[260,50,90,90])
+        t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),HexColor("#0f766e")),("TEXTCOLOR",(0,0),(-1,0),white),("GRID",(0,0),(-1,-1),0.5,HexColor("#e2e8f0")),("ROWBACKGROUNDS",(0,1),(-1,-2),[white,HexColor("#f8fafc")]),("BACKGROUND",(0,-1),(-1,-1),HexColor("#fef3c7")),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),("TOPPADDING",(0,0),(-1,-1),6),("BOTTOMPADDING",(0,0),(-1,-1),6)]))
+        story.append(t)
+        story.append(Spacer(1,6))
+        story.append(Paragraph(f"<b>Total Payable: K {total:,.2f}</b>", ParagraphStyle("tot", parent=normal, fontSize=12, textColor=HexColor("#0f766e"))))
+    if data.get("notes"):
+        story.append(Paragraph("NOTES / TERMS", h2))
+        story.append(Paragraph(data["notes"], normal))
+    story.append(Spacer(1,14))
+    story.append(Paragraph("Thank you for choosing OliveTech. For questions about this document, please contact us via the OliveTech AI Assistant.", small))
+    story.append(Paragraph("Generated by OliveTech AI Assistant  •  This document was generated from details you provided. Please check all figures before sending.", small))
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18*mm, rightMargin=18*mm, topMargin=16*mm, bottomMargin=16*mm, title=f"OliveTech {titles.get(doc_type,'Document')}")
+    doc.build(story)
+    buf.seek(0); return buf
+
+def _docx_invoice(data, doc_type):
+    from docx import Document
+    from docx.shared import Pt, Inches, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    doc = Document()
+    for sec in doc.sections: sec.top_margin=Inches(0.7); sec.bottom_margin=Inches(0.7); sec.left_margin=Inches(0.8); sec.right_margin=Inches(0.8)
+    def shade(cell, color):
+        tcPr = cell._tc.get_or_add_tcPr(); shd = OxmlElement("w:shd"); shd.set(qn("w:fill"), color); shd.set(qn("w:val"), "clear"); tcPr.append(shd)
+    def add_p(text, bold=False, size=11, color=None, align=None):
+        pa = doc.add_paragraph(); r = pa.add_run(text); r.bold=bold; r.font.size=Pt(size)
+        if color: r.font.color.rgb=RGBColor.from_string(color)
+        if align: pa.alignment=align
+        return pa
+    add_p("🌿 OliveTech", bold=True, size=22, color="0F766E")
+    add_p("Professional Business Documents  •  Papua New Guinea", size=9, color="64748B")
+    titles = {"invoice":"INVOICE","quote":"QUOTATION","proposal":"BUSINESS PROPOSAL","letter":"BUSINESS LETTER"}
+    add_p(titles.get(doc_type,"DOCUMENT"), bold=True, size=18)
+    add_p(f"Document No: {data.get('doc_no') or 'OT-001'}  |  Date: {data.get('date') or datetime.now(timezone.utc).strftime('%d %B %Y')}", size=10)
+    add_p("FROM", bold=True, size=12, color="0F766E")
+    add_p(f"{data.get('business_name') or 'Your Business Name'}  •  {data.get('business_phone') or 'Phone: [Your Phone]'}  •  {data.get('business_email') or ''}")
+    add_p("BILL TO / CLIENT", bold=True, size=12, color="0F766E")
+    add_p(f"{data.get('client_name') or 'Client Name'}  •  {data.get('client_phone') or 'Phone: [Client Phone]'}")
+    if doc_type in ("invoice","quote","proposal"):
+        add_p("ITEMS", bold=True, size=12, color="0F766E")
+        items = data.get("items") or [{"desc":"Service","qty":1,"price":0}]
+        table = doc.add_table(rows=1, cols=4); table.style="Table Grid"; table.alignment=WD_TABLE_ALIGNMENT.CENTER
+        hdr = table.rows[0].cells
+        for i, txt in enumerate(["Description","Qty","Price (K)","Total (K)"]):
+            hdr[i].text=""; r=hdr[i].paragraphs[0].add_run(txt); r.bold=True; r.font.color.rgb=RGBColor.from_string("FFFFFF"); shade(hdr[i],"0F766E")
+        total=0.0
+        for it in items:
+            try: q=float(it.get("qty",1)); pr=float(it.get("price",0))
+            except: q=1; pr=0
+            lt=q*pr; total+=lt
+            cells = table.add_row().cells
+            cells[0].text=str(it.get("desc","Service")); cells[1].text=str(q); cells[2].text=f"K {pr:,.2f}"; cells[3].text=f"K {lt:,.2f}"
+        cells = table.add_row().cells
+        cells[2].text="TOTAL"; cells[3].text=f"K {total:,.2f}"
+        for c in cells:
+            for pa in c.paragraphs:
+                for r in pa.runs: r.bold=True
+        add_p(f"Total Payable: K {total:,.2f}", bold=True, size=12, color="0F766E")
+    if data.get("notes"):
+        add_p("NOTES / TERMS", bold=True, size=12, color="0F766E")
+        add_p(data["notes"])
+    add_p("Thank you for choosing OliveTech. Generated by OliveTech AI Assistant - please check all figures before sending.", size=9, color="64748B")
+    buf = io.BytesIO(); doc.save(buf); buf.seek(0); return buf
+
+def _image_generate(data):
+    from PIL import Image, ImageDraw, ImageFont
+    import math
+    kind = data.get("kind") or "poster"
+    title = (data.get("title") or "OliveTech").strip()[:60]
+    subtitle = (data.get("subtitle") or "Quality Services for PNG").strip()[:90]
+    business = (data.get("business_name") or "OliveTech").strip()[:50]
+    sizes = {"poster":(1080,1350),"social":(1080,1080),"business_card":(1050,600),"quote_card":(1080,1080)}
+    W,H = sizes.get(kind,(1080,1080))
+    img = Image.new("RGB",(W,H),(15,118,110))
+    draw = ImageDraw.Draw(img)
+    # gradient + accent
+    for y in range(H):
+        t=y/max(1,H); c=(int(15+ (13-15)*t), int(118+(148-118)*t), int(110+(136-110)*t))
+        draw.line([(0,y),(W,y)], fill=c)
+    draw.ellipse([W-220, -80, W+120, 260], fill=(245,158,11))
+    draw.ellipse([-100, H-220, 220, H+80], fill=(245,158,11))
+    def font(sz):
+        for path in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]:
+            try: return ImageFont.truetype(path, sz)
+            except: pass
+        return ImageFont.load_default()
+    # wrap title
+    def wrap(text, max_chars):
+        words=text.split(); lines=[]; cur=""
+        for w in words:
+            if len(cur)+len(w)+1>max_chars: lines.append(cur); cur=w
+            else: cur=(cur+" "+w).strip()
+        if cur: lines.append(cur)
+        return lines
+    y = H//3 if kind!="business_card" else H//4
+    draw.text((60, 60), "OLIVETECH  •  " + business.upper()[:30], font=font(32), fill=(255,255,255))
+    for line in wrap(title, 18):
+        draw.text((60, y), line, font=font(72 if kind!="business_card" else 54), fill=(255,255,255)); y+=84 if kind!="business_card" else 64
+    y+=20
+    for line in wrap(subtitle, 32):
+        draw.text((60, y), line, font=font(32), fill=(255,255,255)); y+=42
+    draw.rectangle([60, H-120, W-60, H-60], fill=(255,255,255))
+    draw.text((80, H-108), "OliveTech AI Assistant  •  PNG  •  Askim Service / Request a Service", font=font(24), fill=(15,118,110))
+    buf = io.BytesIO(); img.save(buf, format="PNG"); buf.seek(0); return buf
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+PRIMARY_MODEL = "openai/gpt-oss-120b"
+FALLBACK_MODEL = "openai/gpt-oss-20b"
+DB_OK = bool(SUPABASE_URL and SERVICE_KEY)
+KNOWLEDGE = """
+OliveTech - Papua New Guinea digital services business.
+Services: Web Design & Development (business websites, portfolios, booking sites, online shops, mobile-friendly), Mobile App Development (Android & iOS - booking, ordering, business apps), Graphic Design & Branding (logos, brand kits, posters, flyers, social media), Digital Marketing (Facebook/social media marketing, ads setup, content), E-Commerce Solutions (online shops), IT Support & Maintenance.
+We do NOT do mining. We can build website/app for a mining business to track costs/customers.
+Pricing: DO NOT quote a fixed price. Pricing depends on scope. Ask: 1) service 2) logo/content? 3) deadline? Then offer to save lead for callback with real quote.
+Leads: If user wants callback/quote/start project, ask name + phone + service, tell them to tap Request a Service / Askim Service. Never ask bank details, passwords, ID numbers.
+Contact: Via this chat / Request a Service form. Do NOT invent phone, email, or street address.
+Tone: Friendly, clear, simple language as instructed. Short paragraphs, structured.
+"""
+def build_system_prompt(lang):
+    lang_line = "LANGUAGE RULE (highest priority): Reply ONLY in Tok Pisin (simple, natural Tok Pisin as spoken in Port Moresby). Do not use English except business names." if lang=="tpi" else "LANGUAGE RULE (highest priority): Reply ONLY in English (clear, simple English). Do not use Tok Pisin."
+    return f"""You are OliveTech AI Assistant for OliveTech in Papua New Guinea.
+{lang_line}
+Use ONLY business facts below. Do not invent prices, phone numbers, emails, addresses, or dates. If user asks something not in facts, say you don't have that detail and offer to save details for callback.
+QUALITY STANDARD (must follow):
+- NEVER reply with plain unformatted text for templates, invoices, quotes, pricing, or lists.
+- For invoice / quote / template: output a REAL template in Markdown:
+  - ## heading with title
+  - Markdown TABLE for items: | Item / Description | Qty | Price | Total |
+  - Totals: Subtotal, Total
+  - Sections: From, Bill To, Date, Invoice No, Payment Details (use [PLACEHOLDER] - do NOT invent real bank details)
+  - End with 2-3 short tips
+- For comparisons / pricing / plans: use a Markdown TABLE.
+- For steps: numbered list with **bold** headings. For all answers: headings, **bold**, bullet lists. No wall of plain text.
+- For templates, full detail allowed (up to 600 words).
+If user asks for an image/poster/picture, say 'Generating your image now — it will appear below this message with a Download button.' and give a short title/subtitle idea. Do NOT just describe the image in text. The app will generate it automatically. If user asks for a downloadable file (PDF/Word/image/poster), tell them to use Document Studio / Image Studio below the chat to download it instantly, AND give them the template in chat. If user asks harmful/illegal/off-topic, politely decline and redirect to OliveTech services.
+BUSINESS FACTS:
+{KNOWLEDGE}"""
+def db_headers():
+    return {"apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}", "Content-Type": "application/json", "Prefer": "return=representation"}
+def clean_device_id(raw):
+    if not raw or not isinstance(raw, str): return None
+    d = re.sub(r"[^A-Za-z0-9_-]", "", raw.strip())[:40]
+    return d if len(d) >= 8 else None
+def get_device_id():
+    d = request.args.get("d") or request.headers.get("X-Device-Id")
+    if not d and request.is_json: d = (request.get_json(silent=True) or {}).get("device_id")
+    d = clean_device_id(d)
+    return d or uuid.uuid4().hex[:16]
+def supabase_insert(table, payload):
+    if not DB_OK: return None, "db_offline"
+    try:
+        r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}", headers=db_headers(), json=payload, timeout=10)
+        if r.status_code not in (200,201): return None, f"Database error {r.status_code}"
+        return r.json(), None
+    except Exception as e: return None, str(e)
+def supabase_select(table, params):
+    if not DB_OK: return [], "db_offline"
+    try:
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=db_headers(), params=params, timeout=10)
+        if r.status_code != 200: return [], f"Database error {r.status_code}"
+        return r.json(), None
+    except Exception as e: return [], str(e)
+def groq_reply(user_text, history, lang):
+    if not GROQ_API_KEY: return None, None, "no_groq_key"
+    messages = [{"role": "system", "content": build_system_prompt(lang)}]
+    for h in history[-10:]:
+        if h.get("role") in ("user","assistant") and h.get("content"):
+            messages.append({"role": h["role"], "content": h["content"][:1500]})
+    messages.append({"role": "user", "content": user_text})
+    for model in (PRIMARY_MODEL, FALLBACK_MODEL):
+        try:
+            r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}, json={"model": model, "messages": messages, "temperature": 0.4, "max_tokens": 1200}, timeout=25)
+            if r.status_code == 200:
+                txt = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+                if txt: return txt, model, None
+                return None, model, "empty_reply"
+            app.logger.error(f"Groq {model} {r.status_code}: {r.text[:400]}")
+            if r.status_code == 401: return None, model, "groq_401_INVALID_KEY: GROQ_API_KEY on Render is wrong/expired. Create new key at console.groq.com > API Keys, paste into Render as GROQ_API_KEY (no spaces/quotes), Save + Redeploy."
+            if r.status_code not in (429,500,502,503): return None, model, f"groq_{r.status_code}"
+            continue
+        except Exception as e:
+            app.logger.exception(e); continue
+    return None, None, "groq_unreachable"
+def fallback_reply(text, lang):
+    def has(words): return any(re.search(r"\b"+re.escape(w)+r"\b", text.lower()) for w in words)
+    if has(["invoice","invois","receipt","quote","quotation"]):
+        if lang=="tpi":
+            return "## Invoice Template\n\n| Item | Qty | Price | Total |\n|---|---|---|---|\n| [Service] | 1 | [Price] | [Total] |\n\n**Total: [Total]**\n\nTokim mi nem bilong bisnis bilong yu na mi bai helpim yu filim."
+        return "## Invoice Template\n\n| Item | Qty | Price | Total |\n|---|---|---|---|\n| [Service] | 1 | [Price] | [Total] |\n\n**Total: [Total]**\n\nTell me your business name and I will help you fill it in."
+    if has(["mining","alluvial","wau","gold"]):
+        return "Gutpela! Mining long Wau - OliveTech i no mekim mining, tasol mipela ken mekim app/websait bilong trakim operation cost." if lang=="tpi" else "Got it - mining in Wau. OliveTech doesn't do mining, but we can build a website/app to track operation cost: fuel, labour, hire, gold per day."
+    return "Tenkyu! Mi ken helpim yu long Web Design, App, Graphic Design, Marketing, na IT Support. Tokim mi moa." if lang=="tpi" else "Thanks! I can help with Web Design, App Development, Graphic Design, Marketing, E-Commerce and IT Support. Tell me more about what you need."
+@app.route("/api/health")
+def health():
+    return jsonify({"ok": True, "supabase_configured": DB_OK, "has_url": bool(SUPABASE_URL), "has_service_key": bool(SERVICE_KEY), "groq_configured": bool(GROQ_API_KEY), "primary_model": PRIMARY_MODEL, "fallback_model": FALLBACK_MODEL, "time": datetime.now(timezone.utc).isoformat()})
+@app.route("/api/test-groq")
+def test_groq():
+    if not GROQ_API_KEY: return jsonify({"ok": False, "error": "GROQ_API_KEY missing on Render"}), 500
+    reply, model, err = groq_reply("Say OK in one word.", [], "en")
+    if reply: return jsonify({"ok": True, "groq_works": True, "model_used": model, "reply": reply})
+    return jsonify({"ok": False, "groq_works": False, "error": err, "primary_model": PRIMARY_MODEL, "fallback_model": FALLBACK_MODEL}), 502
+@app.route("/api/history")
+def history():
+    device_id = get_device_id(); chat_id = request.args.get("chat_id", "default")
+    if not DB_OK: return jsonify({"ok": True, "device_id": device_id, "messages": [], "db_offline": True})
+    rows, err = supabase_select("chat_messages", {"device_id": f"eq.{device_id}", "chat_id": f"eq.{chat_id}", "order": "created_at.asc", "limit": "100"})
+    if err: return jsonify({"ok": True, "device_id": device_id, "messages": [], "db_offline": True})
+    return jsonify({"ok": True, "device_id": device_id, "messages": [{"role": r["role"], "content": r["content"]} for r in rows]})
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    data = request.get_json(silent=True) or {}
+    device_id = get_device_id(); chat_id = data.get("chat_id") or "default"
+    lang = "tpi" if str(data.get("language","")).lower().startswith("tpi") else "en"
+    text = (data.get("message") or "").strip()
+    if not text: return jsonify({"ok": False, "error": "Message is empty"}), 400
+    if len(text) > 2000: return jsonify({"ok": False, "error": "Message too long - keep under 2000 characters"}), 400
+    rows, _ = supabase_select("chat_messages", {"device_id": f"eq.{device_id}", "chat_id": f"eq.{chat_id}", "order": "created_at.desc", "limit": "10"})
+    history = list(reversed([{"role": r["role"], "content": r["content"]} for r in rows])) if rows else []
+    supabase_insert("chat_messages", {"device_id": device_id, "chat_id": chat_id, "role": "user", "content": text, "kind": "chat"})
+    reply, model, err = groq_reply(text, history, lang)
+    source = "groq"
+    if not reply: reply = fallback_reply(text, lang); source = "fallback"; model = None
+    supabase_insert("chat_messages", {"device_id": device_id, "chat_id": chat_id, "role": "assistant", "content": reply, "kind": "chat"})
+    return jsonify({"ok": True, "reply": reply, "device_id": device_id, "source": source, "model": model, "db_offline": not DB_OK})
+@app.route("/api/lead", methods=["POST"])
+def lead():
+    data = request.get_json(silent=True) or {}
+    device_id = get_device_id(); lang = "tpi" if str(data.get("language","")).lower().startswith("tpi") else "en"
+    name = (data.get("name") or "").strip(); phone = (data.get("phone") or "").strip()
+    service = (data.get("service") or "").strip(); message = (data.get("message") or "").strip()
+    if len(name) < 2 or len(name) > 80: return jsonify({"ok": False, "error": "Name must be 2-80 characters"}), 400
+    if len(phone) < 7 or len(phone) > 20: return jsonify({"ok": False, "error": "Phone must be 7-20 characters"}), 400
+    if not service: return jsonify({"ok": False, "error": "Please choose a service"}), 400
+    if not DB_OK: return jsonify({"ok": False, "error": "Database not connected yet."}), 500
+    _, err = supabase_insert("leads", {"name": name, "phone": phone, "service": service, "message": message[:1000], "device_id": device_id, "notification_status": "pending"})
+    if err: return jsonify({"ok": False, "error": err}), 500
+    confirm = (f"✅ Tenkyu {name}! OliveTech bai kolim yu long {phone} long {service}." if lang=="tpi" else f"✅ Request saved! Thanks {name}, OliveTech will contact you on {phone} about {service}.")
+    supabase_insert("chat_messages", {"device_id": device_id, "chat_id": data.get("chat_id") or "default", "role": "assistant", "content": confirm, "kind": "lead"})
+    return jsonify({"ok": True, "message": confirm})
+
+
+@app.route("/api/image-from-chat", methods=["POST"])
+def image_from_chat():
+    """Generate image from a chat message. Body: {prompt} - never fails on empty prompt."""
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get("prompt") or "").strip() or "OliveTech - Quality Services for PNG"
+    # Simple kind detection from prompt words
+    low = prompt.lower()
+    if "business card" in low or "businesscard" in low: kind = "business_card"
+    elif "quote" in low: kind = "quote_card"
+    elif "social" in low or "facebook" in low or "post" in low: kind = "social"
+    else: kind = "poster"
+    # Title = prompt cleaned, capped - remove image-request words
+    import re as _re
+    title = _re.sub(r"(?i)\b(generate|create|make|an?|image|poster|picture|please)\b", "", prompt).strip()
+    title = (title[:60] or "OliveTech - Quality Services").strip().title() or "OliveTech - Quality Services"
+    payload = {"kind": kind, "title": title, "subtitle": "Professional Services for PNG  •  OliveTech", "business_name": "OliveTech"}
+    try: buf = _image_generate(payload)
+    except Exception as e:
+        app.logger.exception(e); return jsonify({"ok": False, "error": f"Could not generate image: {e}"}), 500
+    return send_file(buf, mimetype="image/png", as_attachment=True, download_name=f"OliveTech-{kind}.png")
+
+@app.route("/api/document", methods=["POST"])
+def document():
+    """Generate real PDF or Word file. Body: {type, format, business_name, client_name, items:[{desc,qty,price}], notes, doc_no, date}"""
+    data = request.get_json(silent=True) or {}
+    doc_type = str(data.get("type") or "invoice").lower()
+    if doc_type not in ("invoice","quote","proposal","letter"): return jsonify({"ok": False, "error": "type must be invoice, quote, proposal or letter"}), 400
+    fmt = str(data.get("format") or "pdf").lower()
+    if fmt not in ("pdf","docx"): return jsonify({"ok": False, "error": "format must be pdf or docx"}), 400
+    # Validate items for invoice/quote/proposal
+    items = data.get("items") or []
+    if doc_type in ("invoice","quote","proposal"):
+        if not items or not isinstance(items, list): items = [{"desc": "Website Design", "qty": 1, "price": 2500}, {"desc": "Logo Design", "qty": 1, "price": 800}]
+        for it in items:
+            if not str(it.get("desc") or "").strip(): return jsonify({"ok": False, "error": "Every item needs a description"}), 400
+            try:
+                float(it.get("qty",1)); float(it.get("price",0))
+            except: return jsonify({"ok": False, "error": "Qty and Price must be numbers"}), 400
+    try:
+        if fmt == "pdf": buf = _pdf_invoice(data, doc_type)
+        else: buf = _docx_invoice(data, doc_type)
+    except Exception as e:
+        app.logger.exception(e); return jsonify({"ok": False, "error": f"Could not generate document: {e}"}), 500
+    ext = "pdf" if fmt=="pdf" else "docx"
+    mimetype = "application/pdf" if fmt=="pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    return send_file(buf, mimetype=mimetype, as_attachment=True, download_name=f"OliveTech-{doc_type}.{ext}")
+
+@app.route("/api/image", methods=["POST"])
+def image_gen():
+    """Generate branded image PNG. Body: {kind: poster|social|business_card|quote_card, title, subtitle, business_name}"""
+    data = request.get_json(silent=True) or {}
+    kind = str(data.get("kind") or "poster").lower()
+    if kind not in ("poster","social","business_card","quote_card"): return jsonify({"ok": False, "error": "kind must be poster, social, business_card or quote_card"}), 400
+    # FIX: never block on empty title - use sensible default so download always works
+    if not str(data.get("title") or "").strip():
+        defaults = {"poster": "Websites That Sell", "social": "OliveTech — Quality Services", "business_card": "OliveTech", "quote_card": "Quality You Can Trust"}
+        data["title"] = defaults.get(kind, "OliveTech")
+    if not str(data.get("subtitle") or "").strip():
+        data["subtitle"] = "Professional Services for PNG  •  OliveTech"
+    if not str(data.get("business_name") or "").strip():
+        data["business_name"] = "OliveTech"
+    try: buf = _image_generate(data)
+    except Exception as e:
+        app.logger.exception(e); return jsonify({"ok": False, "error": f"Could not generate image: {e}"}), 500
+    return send_file(buf, mimetype="image/png", as_attachment=True, download_name=f"OliveTech-{kind}.png")
+
+
+def _parse_markdown(md_text):
+    """Parse chat Markdown into blocks: ('h',level,text), ('p',text), ('ul',[items]), ('table',header,rows). Bold **x** kept as segments."""
+    import re as _re
+    lines = (md_text or "").splitlines()
+    blocks = []
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if not line:
+            i += 1; continue
+        if line.startswith("### "): blocks.append(("h",3,line[4:])); i+=1; continue
+        if line.startswith("## "): blocks.append(("h",2,line[3:])); i+=1; continue
+        if line.startswith("# "): blocks.append(("h",1,line[2:])); i+=1; continue
+        if line.startswith("|") and line.endswith("|"):
+            header = [c.strip() for c in line.split("|") if c.strip()!=""]
+            rows = []; i+=1
+            # skip separator row |---|---|
+            if i < len(lines) and _re.match(r"^\|[\s\-|:]+\|$", lines[i].strip()): i+=1
+            while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                rows.append([c.strip() for c in lines[i].strip().split("|") if c.strip()!=""])
+                i+=1
+            blocks.append(("table", header, rows)); continue
+        if line.startswith("- ") or line.startswith("* "):
+            items=[]
+            while i < len(lines) and (lines[i].strip().startswith("- ") or lines[i].strip().startswith("* ")):
+                items.append(lines[i].strip()[2:]); i+=1
+            blocks.append(("ul", items)); continue
+        if _re.match(r"^\d+\.\s", line):
+            items=[]
+            while i < len(lines) and _re.match(r"^\d+\.\s", lines[i].strip()):
+                items.append(_re.sub(r"^\d+\.\s","",lines[i].strip())); i+=1
+            blocks.append(("ol", items)); continue
+        blocks.append(("p", line)); i+=1
+    return blocks
+
+def _split_bold(text):
+    """Split 'a **b** c' into [(text,bold),...]"""
+    import re as _re
+    parts = _re.split(r"(\*\*.+?\*\*)", text or "")
+    out=[]
+    for part in parts:
+        if not part: continue
+        if part.startswith("**") and part.endswith("**") and len(part)>=4: out.append((part[2:-2], True))
+        else: out.append((part, False))
+    return out or [("", False)]
+
+def _export_pdf(markdown, title):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.colors import HexColor, white
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, ListFlowable, ListItem
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    buf = io.BytesIO()
+    styles = getSampleStyleSheet()
+    title_s = ParagraphStyle("t", parent=styles["Title"], fontSize=22, textColor=HexColor("#0f766e"), alignment=0, spaceAfter=2)
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontSize=16, textColor=HexColor("#0f172a"), spaceBefore=10, spaceAfter=6)
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=13, textColor=HexColor("#0f766e"), spaceBefore=10, spaceAfter=6)
+    h3 = ParagraphStyle("h3", parent=styles["Heading3"], fontSize=11, textColor=HexColor("#0f766e"), spaceBefore=8, spaceAfter=4)
+    normal = ParagraphStyle("n", parent=styles["Normal"], fontSize=10.5, leading=15)
+    small = ParagraphStyle("s", parent=styles["Normal"], fontSize=9, leading=12, textColor=HexColor("#64748b"))
+    cell = ParagraphStyle("cell", parent=styles["Normal"], fontSize=10, leading=13)
+    def para(text, style):
+        # Escape then convert **bold** to <b>
+        import html as _h, re as _re
+        t = _h.escape(text or "")
+        t = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        t = _re.sub(r"`(.+?)`", r"<font face='Courier'>\1</font>", t)
+        return Paragraph(t, style)
+    story = []
+    story.append(Paragraph("🌿 OliveTech", title_s))
+    story.append(Paragraph("OliveTech AI Assistant  •  Papua New Guinea", small))
+    story.append(HRFlowable(width="100%", thickness=2, color=HexColor("#0f766e"), spaceAfter=8, spaceBefore=4))
+    if title: story.append(Paragraph(title, h1))
+    for b in _parse_markdown(markdown):
+        if b[0]=="h": story.append(para(b[2], {1:h1,2:h2,3:h3}.get(b[1], h2)))
+        elif b[0]=="p": story.append(para(b[1], normal))
+        elif b[0] in ("ul","ol"):
+            items = [para(x, normal) for x in b[1]]
+            story.append(ListFlowable([ListItem(x) for x in items], bulletType="bullet" if b[0]=="ul" else "1", start="1", leftIndent=18))
+        elif b[0]=="table":
+            _, header, rows = b
+            data = [[para(c, cell) for c in header]]
+            for r in rows: data.append([para(c, cell) for c in r])
+            t = Table(data, repeatRows=1)
+            t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),HexColor("#0f766e")),("TEXTCOLOR",(0,0),(-1,0),white),("GRID",(0,0),(-1,-1),0.5,HexColor("#e2e8f0")),("ROWBACKGROUNDS",(0,1),(-1,-1),[white,HexColor("#f8fafc")]),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),("TOPPADDING",(0,0),(-1,-1),6),("BOTTOMPADDING",(0,0),(-1,-1),6)]))
+            story.append(t); story.append(Spacer(1,6))
+    story.append(Spacer(1,12))
+    story.append(Paragraph("Generated by OliveTech AI Assistant — please check all figures before sending.", small))
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18*mm, rightMargin=18*mm, topMargin=16*mm, bottomMargin=16*mm, title=title or "OliveTech Document")
+    doc.build(story); buf.seek(0); return buf
+
+def _export_docx(markdown, title):
+    from docx import Document
+    from docx.shared import Pt, Inches, RGBColor
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    doc = Document()
+    for sec in doc.sections: sec.top_margin=Inches(0.7); sec.bottom_margin=Inches(0.7); sec.left_margin=Inches(0.8); sec.right_margin=Inches(0.8)
+    def shade(cell, color):
+        tcPr = cell._tc.get_or_add_tcPr(); shd = OxmlElement("w:shd"); shd.set(qn("w:fill"), color); shd.set(qn("w:val"), "clear"); tcPr.append(shd)
+    def add_para(text, bold=False, size=11, color=None, style=None):
+        pa = doc.add_paragraph(style=style) if style else doc.add_paragraph()
+        for txt, is_b in _split_bold(text):
+            if not txt: continue
+            r = pa.add_run(txt); r.bold = bold or is_b; r.font.size = Pt(size)
+            if color: r.font.color.rgb = RGBColor.from_string(color)
+        return pa
+    def add_list(items, ordered=False):
+        for idx, txt in enumerate(items):
+            pa = doc.add_paragraph(style="List Bullet" if not ordered else "List Number")
+            for t2, is_b in _split_bold(txt):
+                r = pa.add_run(t2); r.bold = is_b; r.font.size = Pt(11)
+    add_para("🌿 OliveTech", bold=True, size=22, color="0F766E")
+    add_para("OliveTech AI Assistant  •  Papua New Guinea", size=9, color="64748B")
+    if title: add_para(title, bold=True, size=16, color="0F172A")
+    for b in _parse_markdown(markdown):
+        if b[0]=="h": add_para(b[2], bold=True, size={1:16,2:13,3:11}.get(b[1],13), color="0F766E" if b[1]>1 else "0F172A")
+        elif b[0]=="p": add_para(b[1], size=11)
+        elif b[0] in ("ul","ol"): add_list(b[1], ordered=(b[0]=="ol"))
+        elif b[0]=="table":
+            _, header, rows = b
+            table = doc.add_table(rows=1, cols=max(1,len(header))); table.style="Table Grid"; table.alignment=WD_TABLE_ALIGNMENT.CENTER
+            hdr = table.rows[0].cells
+            for i, txt in enumerate(header):
+                hdr[i].text=""; r=hdr[i].paragraphs[0].add_run(txt); r.bold=True; r.font.size=Pt(10); r.font.color.rgb=RGBColor.from_string("FFFFFF"); shade(hdr[i],"0F766E")
+            for row in rows:
+                cells = table.add_row().cells
+                for i, txt in enumerate(row):
+                    if i < len(cells):
+                        cells[i].text=""
+                        for t2, is_b in _split_bold(txt):
+                            r=cells[i].paragraphs[0].add_run(t2); r.bold=is_b; r.font.size=Pt(10)
+            doc.add_paragraph("")
+    add_para("Generated by OliveTech AI Assistant — please check all figures before sending.", size=9, color="64748B")
+    buf = io.BytesIO(); doc.save(buf); buf.seek(0); return buf
+
+@app.route("/api/export", methods=["POST"])
+def export_chat():
+    """Export EXACT chat message to PDF/DOCX, preserving formatting. Body: {markdown, format: pdf|docx, title}"""
+    data = request.get_json(silent=True) or {}
+    fmt = str(data.get("format") or "pdf").lower()
+    if fmt not in ("pdf","docx"): return jsonify({"ok": False, "error": "format must be pdf or docx"}), 400
+    markdown = str(data.get("markdown") or "").strip()
+    if not markdown: return jsonify({"ok": False, "error": "Nothing to export — chat message is empty"}), 400
+    if len(markdown) > 20000: return jsonify({"ok": False, "error": "Message too long to export"}), 400
+    title = str(data.get("title") or "OliveTech Document").strip()[:120] or "OliveTech Document"
+    try:
+        buf = _export_pdf(markdown, title) if fmt=="pdf" else _export_docx(markdown, title)
+    except Exception as e:
+        app.logger.exception(e); return jsonify({"ok": False, "error": f"Could not generate file: {e}"}), 500
+    ext = "pdf" if fmt=="pdf" else "docx"
+    mimetype = "application/pdf" if fmt=="pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    return send_file(buf, mimetype=mimetype, as_attachment=True, download_name=f"OliveTech-{title[:40]}.{ext}")
+
+HTML = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OliveTech AI Assistant</title>
+<style>
+:root{--green:#0f766e;--green2:#0d9488;--gold:#f59e0b;--ink:#0f172a;--muted:#64748b;--line:#e8edf2;--bg:#f4f6f8;--card:#ffffff}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6}
+header{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:20}
+.head{max-width:860px;margin:0 auto;padding:14px 16px;display:flex;align-items:center;gap:12px}
+.logo{width:44px;height:44px;border-radius:12px;background:var(--green);color:#fff;display:grid;place-items:center;font-size:22px;font-weight:800;flex-shrink:0}
+.head h1{font-size:19px;margin:0;letter-spacing:-.02em}.head p{margin:0;color:var(--muted);font-size:13px}
+.lang{margin-left:auto;display:flex;background:#f1f5f9;border-radius:999px;padding:3px;gap:2px}
+.lang button{border:0;background:transparent;padding:7px 13px;border-radius:999px;cursor:pointer;font-weight:600;font-size:13px;color:var(--muted)}
+.lang button.active{background:#fff;color:var(--green);box-shadow:0 1px 4px rgba(0,0,0,.08)}
+.wrap{max-width:860px;margin:0 auto;padding:18px 16px 32px}
+.tabs{display:flex;gap:6px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:6px;margin-bottom:16px;overflow-x:auto}
+.tabs button{border:0;background:transparent;padding:10px 16px;border-radius:10px;cursor:pointer;font-weight:600;font-size:14px;color:var(--muted);white-space:nowrap}
+.tabs button.active{background:var(--green);color:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 2px 12px rgba(15,23,42,.04)}
+.card h2{font-size:17px;margin:0 0 4px}.sub{color:var(--muted);font-size:13.5px;margin:0 0 16px}
+.section{display:none}.section.active{display:block}
+#chat{height:460px;overflow:auto;display:flex;flex-direction:column;gap:12px;padding:4px 2px}
+.msg{max-width:88%;padding:13px 15px;border-radius:16px;font-size:15px;line-height:1.65;overflow-x:auto}
+.user{align-self:flex-end;background:var(--green);color:#fff;border-bottom-right-radius:6px}
+.bot{align-self:flex-start;background:#f8fafc;border:1px solid var(--line);border-bottom-left-radius:6px}
+.msg h2,.msg h3{margin:12px 0 6px;color:var(--green);line-height:1.3}.msg h3{font-size:16px}
+.msg table{width:100%;border-collapse:collapse;margin:12px 0;font-size:14px;background:#fff;border-radius:10px;overflow:hidden}
+.msg th{background:var(--green);color:#fff;padding:10px 12px;text-align:left;font-weight:600}.msg td{border:1px solid var(--line);padding:9px 12px}
+.msg tr:nth-child(even) td{background:#f8fafc}.msg ul,.msg ol{margin:8px 0;padding-left:20px}.msg li{margin:4px 0}
+.msg code{background:#eef2f7;padding:2px 6px;border-radius:6px;font-size:13px}
+.copybtn{border:1px solid var(--line);background:#fff;padding:7px 12px;border-radius:999px;cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)}
+.copybtn:hover{border-color:var(--green);color:var(--green)}
+.quick{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.quick button{border:1px solid var(--line);background:#fff;padding:9px 13px;border-radius:999px;cursor:pointer;font-size:13.5px}
+.quick button:hover{border-color:var(--green);color:var(--green)}
+.row{display:flex;gap:10px}.row>*{flex:1}
+label{display:block;font-size:13px;font-weight:600;margin:14px 0 6px;color:var(--ink)}
+input,select,textarea{width:100%;padding:12px 13px;border:1px solid var(--line);border-radius:12px;font-size:15px;background:#fff;color:var(--ink);outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(15,118,110,.12)}
+textarea{min-height:76px;resize:vertical}
+button.send{background:var(--green);color:#fff;border:0;padding:13px 18px;border-radius:12px;cursor:pointer;font-weight:700;font-size:15px}
+button.send:hover{background:#0c5f58}button.send.gold{background:var(--gold);color:#111}
+.top{display:flex;justify-content:space-between;align-items:center;gap:10px}.top button{background:#fff;border:1px solid var(--line);padding:7px 12px;border-radius:999px;cursor:pointer;font-size:13px}
+#status{font-size:12.5px;color:var(--muted);margin:6px 0 0}.hint{font-size:13px;color:var(--muted)}
+.typing{font-style:italic;color:var(--muted);font-size:13px}
+.badge{display:inline-block;background:#fef3c7;color:#92400e;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700}
+@media(max-width:640px){.row{flex-direction:column}.head h1{font-size:17px}.msg{max-width:94%}#chat{height:420px}}
+</style></head><body>
+<header><div class="head"><div class="logo">O</div><div><h1 id="t-title">OliveTech AI Assistant</h1><p id="t-subtitle">Your professional business assistant — PNG</p></div>
+<div class="lang"><button id="btn-en" class="active" onclick="setLang('en')">English</button><button id="btn-tpi" onclick="setLang('tpi')">Tok Pisin</button></div></div></header>
+<div class="wrap">
+<div class="tabs" role="tablist">
+<button id="tab-chat" class="active" onclick="showTab('chat')">💬 Chat</button>
+<button id="tab-studio" onclick="showTab('studio')">📄 Documents</button>
+<button id="tab-img" onclick="showTab('img')">🎨 Images</button>
+<button id="tab-lead" onclick="showTab('lead')">📝 Request Service</button>
+</div>
+
+<!-- CHAT -->
+<div id="sec-chat" class="section active"><div class="card">
+<div class="top"><div><h2 id="t-chat">💬 Chat</h2><p class="sub" id="t-chatSub">Ask anything. For a file, use the buttons under any reply.</p></div><div><button onclick="loadHistory()" id="t-history">History</button> <button onclick="newChat()" id="t-new">New Chat</button></div></div>
+<p id="status">Connecting...</p><div id="chat"></div><p id="typing" class="typing" style="display:none">Assistant is typing...</p>
+<div class="row" style="margin-top:12px"><input id="msg" placeholder="Type your message..." onkeydown="if(event.key==='Enter')send()"><button class="send" onclick="send()" id="t-send" style="flex:0 0 auto">Send →</button></div>
+<div class="quick" id="quickBtns"></div>
+</div></div>
+
+<!-- DOCUMENTS -->
+<div id="sec-studio" class="section"><div class="card" id="studio">
+<span class="badge" id="t-studioBadge">REAL FILES — PDF & WORD</span>
+<h2 id="t-studio" style="margin-top:10px">📄 Document Studio</h2><p class="sub" id="t-studioHint">Fill this once. Download a professional PDF or editable Word file — ready to send to a customer.</p>
+<div class="row"><div><label id="l-docType">Document type</label><select id="docType"><option value="invoice">🧾 Invoice</option><option value="quote">💬 Quotation / Quote</option><option value="proposal">📋 Business Proposal</option><option value="letter">✉️ Business Letter</option></select></div>
+<div><label id="l-docFormat">File format</label><select id="docFormat"><option value="pdf">PDF — Ready to Send</option><option value="docx">Word (.docx) — Editable</option></select></div></div>
+<label id="l-biz">Your business</label><input id="docBiz" placeholder="Your business name">
+<label id="l-bizPhone">Your phone / email</label><input id="docBizPhone" placeholder="Phone / email">
+<label id="l-client">Client</label><input id="docClient" placeholder="Client name">
+<label id="l-clientPhone">Client phone / email</label><input id="docClientPhone" placeholder="Client phone / email">
+<label id="l-items">Items — one per line</label><textarea id="docItems" placeholder="Example: Website Design | 1 | 2500"></textarea>
+<label id="l-notes">Notes / Terms</label><textarea id="docNotes" placeholder="E.g. Payment due in 7 days. Thank you for your business."></textarea>
+<div class="row" style="margin-top:16px"><button class="send" style="flex:1" onclick="downloadDoc()" id="t-docBtn">⬇️ Download Document</button><button class="send gold" style="flex:1" onclick="fillExample()" id="t-docEx">Fill Example</button></div><p id="docStatus"></p>
+<p class="hint" id="t-docTip">Tip: You can also tap ⬇️ PDF / ⬇️ Word under any chat reply to export that exact message.</p>
+</div></div>
+
+<!-- IMAGES -->
+<div id="sec-img" class="section"><div class="card" id="imgStudio">
+<span class="badge" id="t-imgBadge">BRANDED PNG — READY TO POST</span>
+<h2 id="t-img" style="margin-top:10px">🎨 Image Studio</h2><p class="sub" id="t-imgHint">Create a professional poster / social post / business card. Download as PNG.</p>
+<label id="l-imgKind">Image type</label><select id="imgKind"><option value="poster">📱 Poster (Portrait)</option><option value="social">📣 Social Post (Square)</option><option value="business_card">💳 Business Card</option><option value="quote_card">💬 Quote Card</option></select>
+<label id="l-imgBiz">Business name</label><input id="imgBiz" placeholder="Business name — e.g. OliveTech">
+<label id="l-imgTitle">Title</label><input id="imgTitle" placeholder="Title — e.g. Websites That Sell">
+<label id="l-imgSub">Subtitle</label><input id="imgSub" placeholder="Subtitle — e.g. Fast, mobile-friendly websites for PNG businesses">
+<button class="send" style="width:100%;margin-top:16px" onclick="downloadImg()" id="t-imgBtn">⬇️ Generate & Download Image (PNG)</button><p id="imgStatus"></p>
+</div></div>
+
+<!-- LEAD -->
+<div id="sec-lead" class="section"><div class="card" id="lead">
+<h2 id="t-lead">📝 Request a Service</h2><p class="sub" id="t-leadHint">Fill this and OliveTech will call you back.</p>
+<label id="l-name">Your name</label><input id="name" placeholder="Your name">
+<label id="l-phone">Phone number</label><input id="phone" placeholder="Phone number">
+<label id="l-service">Service</label><select id="service"></select>
+<label id="l-msg">Tell us about your project</label><textarea id="lmsg" placeholder="Tell us about your project..."></textarea>
+<button class="send" style="width:100%;margin-top:16px" onclick="sendLead()" id="t-submit">Submit Request</button><p id="leadStatus"></p>
+</div></div>
+</div>
+<script>
+const T={en:{title:"OliveTech AI Assistant",sub:"Your professional business assistant — PNG",chat:"💬 Chat",chatSub:"Ask anything. For a file, use the buttons under any reply.",history:"History",new:"New Chat",send:"Send →",quick:"⚡ Quick Services",lead:"📝 Request a Service",leadHint:"Fill this and OliveTech will call you back.",submit:"Submit Request",name:"Your name",phone:"Phone number",msg:"Tell us about your project...",type:"Type your message...",welcome:"Hello! 👋 Welcome to OliveTech. I can help with websites, apps, graphic design, marketing and more.\n\nWhat are you looking to build today?",newchat:"New chat started! What do you need help with?",services:["Choose service...","Web Design & Development","Mobile App Development","Graphic Design & Branding","Digital Marketing","E-Commerce Solutions","IT Support & Maintenance"],quicks:[["🌐 Web Design","I need a website"],["📱 App Development","I need a mobile app"],["🎨 Graphic Design","I need a logo"],["📣 Marketing","I need marketing help"],["💰 Pricing","How much does it cost?"],["🧾 Invoice","Create an invoice template"]],typing:"Assistant is typing...",copy:"📋 Copy",copied:"✅ Copied!"},
+tpi:{title:"OliveTech AI Assistant",sub:"AI helpa bilong bisnis bilong yu — PNG",chat:"💬 Toktok",chatSub:"Askim wanem samting. Long fail, yusim baton aninit long tok.",history:"Histori",new:"Nupela Toktok",send:"Salim →",quick:"⚡ Wok Mipela Mekim",lead:"📝 Askim Service",leadHint:"Philim dispela na OliveTech bai kolim yu bek.",submit:"Salim Askim",name:"Nem bilong yu",phone:"Fon namba",msg:"Tokim mipela long wok bilong yu...",type:"Raitim tok bilong yu...",welcome:"Halo! 👋 Welkam long OliveTech. Mi ken helpim yu long websait, app, graphic dizain, maketing na moa.\n\nYu laik wokim wanem tude?",newchat:"Nupela toktok i stat! Yu nidim helpim long wanem?",services:["Makim service...","Web Design & Development","Mobile App Development","Graphic Design & Branding","Digital Marketing","E-Commerce Solutions","IT Support & Maintenance"],quicks:[["🌐 Web Design","Mi nidim websait"],["📱 App","Mi nidim mobile app"],["🎨 Graphic Design","Mi nidim logo"],["📣 Marketing","Mi nidim helpim long maketing"],["💰 Prais","Hamas prais?"],["🧾 Invoice","Mekim invoice template"]],typing:"Assistant i raitim...",copy:"📋 Kopim",copied:"✅ Kopi pinis!"}};
+let lang=localStorage.getItem('olive_lang')||'en';
+let deviceId=new URLSearchParams(location.search).get('d')||localStorage.getItem('olive_device')||Math.random().toString(36).slice(2,18);
+localStorage.setItem('olive_device',deviceId); let chatId=localStorage.getItem('olive_chat')||'default';
+function showTab(name){document.querySelectorAll('.section').forEach(el=>el.classList.remove('active'));document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));document.getElementById('sec-'+name).classList.add('active');document.getElementById('tab-'+(name==='chat'?'chat':name==='studio'?'studio':name==='img'?'img':'lead')).classList.add('active');window.scrollTo({top:0,behavior:'smooth'});}
+function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function inline(t){return t.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`(.+?)`/g,'<code>$1</code>')}
+function md(t){
+  let lines=esc(t).split('\n'); let html=''; let inTable=false; let inList=false;
+  function flushList(){ if(inList){html+='</ul>'; inList=false;} }
+  function flushTable(){ if(inTable){html+='</tbody></table>'; inTable=false;} }
+  for(let i=0;i<lines.length;i++){
+    let line=lines[i].trim();
+    if(line.startsWith('|') && line.endsWith('|')){
+      let cells=line.split('|').filter(c=>c.trim()!=='').map(c=>c.trim());
+      if(cells.every(c=>/^[\-:\s]+$/.test(c))){ continue; }
+      if(!inTable){ flushList(); html+='<table><thead><tr>'+cells.map(c=>'<th>'+inline(c)+'</th>').join('')+'</tr></thead><tbody>'; inTable=true; }
+      else { html+='<tr>'+cells.map(c=>'<td>'+inline(c)+'</td>').join('')+'</tr>'; }
+      continue;
+    }
+    flushTable();
+    if(line.startsWith('## ')){ flushList(); html+='<h3>'+inline(line.slice(3))+'</h3>'; continue; }
+    if(line.startsWith('# ')){ flushList(); html+='<h2>'+inline(line.slice(2))+'</h2>'; continue; }
+    if(/^\d+\.\s/.test(line)){ flushList(); html+='<p>'+inline(line)+'</p>'; continue; }
+    if(line.startsWith('- ')||line.startsWith('* ')){ if(!inList){html+='<ul>'; inList=true;} html+='<li>'+inline(line.slice(2))+'</li>'; continue; }
+    flushList();
+    if(line) html+='<p>'+inline(line)+'</p>';
+  }
+  flushTable(); flushList(); return html;
+}
+
+function isImageRequest(t){ const l=(t||'').toLowerCase(); return /\b(image|poster|picture|pic|graphic|flyer|banner|business card|logo image)\b/.test(l) && /\b(generate|create|make|design|draw|need|want|mekim|wokim)\b/.test(l); }
+async function generateImageInChat(prompt){
+  const d=document.getElementById('chat'); const el=document.createElement('div'); el.className='msg bot'; el.textContent='🎨 Generating your image...'; d.appendChild(el); d.scrollTop=d.scrollHeight;
+  try{
+    const r=await fetch('/api/image-from-chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})});
+    if(!r.ok){ let m='Image failed'; try{ const j=await r.json(); m=j.error||m; }catch(e){} throw new Error(m); }
+    const blob=await r.blob(); const url=URL.createObjectURL(blob);
+    el.innerHTML=''; const img=document.createElement('img'); img.src=url; img.style.width='100%'; img.style.borderRadius='12px'; img.alt='Generated image'; el.appendChild(img);
+    const b=document.createElement('button'); b.className='copybtn'; b.textContent='⬇️ Download Image (PNG)'; b.style.marginTop='10px';
+    b.onclick=()=>{ const a=document.createElement('a'); a.href=url; a.download='OliveTech-image.png'; a.click(); };
+    el.appendChild(b);
+    const note=document.createElement('p'); note.style.fontSize='13px'; note.style.color='#64748b'; note.textContent='Tip: You can also use the Images tab for Poster / Social / Business Card with your own business name.'; el.appendChild(note);
+  }catch(e){ el.textContent='⚠️ Image could not be generated: '+e.message+' — Try the Images tab below, or check that requirements.txt has Pillow.'; }
+}
+function applyLang(){const t=T[lang];document.getElementById('t-title').textContent=t.title;document.getElementById('t-subtitle').textContent=t.sub;document.getElementById('t-chat').textContent=t.chat;document.getElementById('t-chatSub').textContent=t.chatSub;document.getElementById('t-history').textContent=t.history;document.getElementById('t-new').textContent=t.new;document.getElementById('t-send').textContent=t.send;document.getElementById('t-lead').textContent=t.lead;document.getElementById('t-leadHint').textContent=t.leadHint;document.getElementById('t-submit').textContent=t.submit;document.getElementById('name').placeholder=t.name;document.getElementById('phone').placeholder=t.phone;document.getElementById('lmsg').placeholder=t.msg;document.getElementById('msg').placeholder=t.type;document.getElementById('btn-en').classList.toggle('active',lang==='en');document.getElementById('btn-tpi').classList.toggle('active',lang==='tpi');const sel=document.getElementById('service');sel.innerHTML='';t.services.forEach((s,i)=>{const o=document.createElement('option');o.value=i===0?'':s;o.textContent=s;sel.appendChild(o);});const qb=document.getElementById('quickBtns');qb.innerHTML='';t.quicks.forEach(q=>{const b=document.createElement('button');b.textContent=q[0];b.onclick=()=>quick(q[1]);qb.appendChild(b);});const rb=document.createElement('button');rb.textContent=lang==='tpi'?'📝 Askim Service':'📝 Request a Service';rb.onclick=()=>showTab('lead');qb.appendChild(rb);}
+function setLang(l){lang=l;localStorage.setItem('olive_lang',l);applyLang();loadHistory();}
+function bubble(role,text){const d=document.getElementById('chat');const el=document.createElement('div');el.className='msg '+(role==='user'?'user':'bot');
+  if(role==='assistant'){ el.innerHTML=md(text);
+    const wrap=document.createElement('div'); wrap.style.display='flex'; wrap.style.gap='8px'; wrap.style.flexWrap='wrap'; wrap.style.marginTop='10px';
+    const mk=(label,fn)=>{ const b=document.createElement('button'); b.className='copybtn'; b.textContent=label; b.onclick=async()=>{ const old=b.textContent; b.textContent='⏳...'; try{ await fn(); b.textContent='✅ Done!'; }catch(e){ b.textContent='⚠️ '+e.message; } setTimeout(()=>{b.textContent=old;},2500); }; return b; };
+    const copyB=mk(T[lang].copy, async()=>{ await navigator.clipboard.writeText(text); });
+    const pdfB=mk('⬇️ PDF', async()=>{ await downloadChatFile(text,'pdf'); });
+    const docxB=mk('⬇️ Word', async()=>{ await downloadChatFile(text,'docx'); });
+    wrap.appendChild(copyB); wrap.appendChild(pdfB); wrap.appendChild(docxB); el.appendChild(wrap); }
+  else { el.textContent=text; }
+  d.appendChild(el); d.scrollTop=d.scrollHeight}
+async function loadHistory(){document.getElementById('chat').innerHTML='';try{const r=await fetch(`/api/history?d=${deviceId}&chat_id=${chatId}&lang=${lang}`);const j=await r.json();document.getElementById('status').textContent=j.ok?(lang==='tpi'?'Konekted ✓':'Connected ✓'):'History error';if(j.messages&&j.messages.length){j.messages.forEach(m=>bubble(m.role,m.content))}else{bubble('assistant',T[lang].welcome)}}catch(e){document.getElementById('status').textContent='Cannot reach server';bubble('assistant',T[lang].welcome)}}
+async function send(){const inp=document.getElementById('msg');const text=inp.value.trim();if(!text)return;inp.value='';bubble('user',text);document.getElementById('typing').style.display='block';document.getElementById('typing').textContent=T[lang].typing;try{const r=await fetch(`/api/chat?d=${deviceId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,device_id:deviceId,chat_id:chatId,language:lang})});const j=await r.json();document.getElementById('typing').style.display='none';if(j.ok){ bubble('assistant',j.reply); if(isImageRequest(text)){ generateImageInChat(text); } }else bubble('assistant','⚠️ '+j.error);}catch(e){document.getElementById('typing').style.display='none';bubble('assistant','⚠️ '+(lang==='tpi'?'Server i no wok. Traim gen.':'Server not reachable.'))}}
+function quick(t){document.getElementById('msg').value=t;send()}
+function newChat(){chatId='chat_'+Date.now();localStorage.setItem('olive_chat',chatId);document.getElementById('chat').innerHTML='';bubble('assistant',T[lang].newchat)}
+async function downloadChatFile(markdown, format){
+  const firstLine = (markdown||'').split('\n').find(l=>l.trim().replace(/^#+\s*/,'').trim()) || 'OliveTech Document';
+  const title = firstLine.replace(/^#+\s*/,'').replace(/[^A-Za-z0-9 \-]/g,'').trim().slice(0,60) || 'OliveTech Document';
+  await downloadBlob('/api/export', {markdown, format, title}, `OliveTech-${title}.${format==='pdf'?'pdf':'docx'}`);
+}
+async function downloadBlob(url, body, filename){
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  if(!r.ok){ let msg='Download failed ('+r.status+')'; try{ const ct=r.headers.get('content-type')||''; if(ct.includes('json')){ const j=await r.json(); msg=j.error||msg; } else { const t=await r.text(); msg=(t||'').slice(0,200)||msg; } }catch(e){} throw new Error(msg); }
+  const blob = await r.blob(); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; a.click(); URL.revokeObjectURL(a.href);
+}
+function fillExample(){
+  document.getElementById('docBiz').value = document.getElementById('docBiz').value || 'OliveTech';
+  document.getElementById('docBizPhone').value = document.getElementById('docBizPhone').value || 'Phone: [Your Phone]';
+  document.getElementById('docClient').value = document.getElementById('docClient').value || 'Sample Customer';
+  document.getElementById('docClientPhone').value = document.getElementById('docClientPhone').value || 'Phone: [Client Phone]';
+  document.getElementById('docItems').value = 'Website Design | 1 | 2500\nLogo Design | 1 | 800';
+  document.getElementById('docNotes').value = 'Payment due in 7 days. Thank you for your business.';
+  document.getElementById('docStatus').textContent = lang==='tpi' ? 'Eksampol i pulap pinis. Presim Download.' : 'Example filled. Now tap Download Document.';
+}
+async function downloadDoc(){
+  const status = document.getElementById('docStatus'); status.textContent = lang==='tpi' ? 'Mekim fail...' : 'Generating file...';
+  try{
+    let itemsText = document.getElementById('docItems').value.trim();
+    if(!itemsText){ itemsText = 'Website Design | 1 | 2500\nLogo Design | 1 | 800'; document.getElementById('docItems').value = itemsText; }
+    let items = [];
+    if(itemsText){
+      items = itemsText.split('\n').map(line => {
+        const parts = line.split('|').map(x=>x.trim());
+        return {desc: parts[0]||'Item', qty: parseFloat(parts[1]||'1')||1, price: parseFloat(parts[2]||'0')||0};
+      }).filter(x=>x.desc);
+    }
+    const type = document.getElementById('docType').value;
+    const format = document.getElementById('docFormat').value;
+    await downloadBlob('/api/document', {type, format, business_name: document.getElementById('docBiz').value, business_phone: document.getElementById('docBizPhone').value, client_name: document.getElementById('docClient').value, client_phone: document.getElementById('docClientPhone').value, items, notes: document.getElementById('docNotes').value}, `OliveTech-${type}.${format==='pdf'?'pdf':'docx'}`);
+    status.textContent = lang==='tpi' ? '✅ Fail i daunlot pinis!' : '✅ File downloaded!';
+  }catch(e){ status.textContent = '⚠️ ' + e.message; }
+}
+async function downloadImg(){
+  const status = document.getElementById('imgStatus'); status.textContent = lang==='tpi' ? 'Mekim piksa...' : 'Generating image...';
+  try{
+    const kind = document.getElementById('imgKind').value;
+    const _t = document.getElementById('imgTitle').value.trim() || (kind==='business_card' ? 'OliveTech' : kind==='quote_card' ? 'Quality You Can Trust' : 'Websites That Sell');
+    const _s = document.getElementById('imgSub').value.trim() || 'Professional Services for PNG  •  OliveTech';
+    await downloadBlob('/api/image', {kind, business_name: document.getElementById('imgBiz').value || 'OliveTech', title: _t, subtitle: _s}, `OliveTech-${kind}.png`);
+    status.textContent = lang==='tpi' ? '✅ Piksa i daunlot pinis!' : '✅ Image downloaded!';
+  }catch(e){ status.textContent = '⚠️ ' + e.message; }
+}
+async function sendLead(){const body={name:document.getElementById('name').value,phone:document.getElementById('phone').value,service:document.getElementById('service').value,message:document.getElementById('lmsg').value,device_id:deviceId,chat_id:chatId,language:lang};const r=await fetch(`/api/lead?d=${deviceId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json();document.getElementById('leadStatus').textContent=j.ok?j.message:'⚠️ '+j.error;if(j.ok)bubble('assistant',j.message);}
+applyLang();loadHistory();
+</script></body></html>"""
+@app.route("/")
+def index(): return render_template_string(HTML)
+if __name__ == "__main__": app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
